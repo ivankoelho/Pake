@@ -5,7 +5,7 @@ use tauri::{AppHandle, Config, Manager, WebviewWindow};
 
 pub fn get_pake_config() -> (PakeConfig, Config) {
     #[cfg(feature = "cli-build")]
-    let pake_config: PakeConfig = serde_json::from_str(include_str!("../.pake/pake.json"))
+    let pake_config: PakeConfig = serde_json::from_str(include_str!("..\/.pake/pake.json"))
         .expect("Failed to parse pake config");
 
     #[cfg(not(feature = "cli-build"))]
@@ -24,7 +24,19 @@ pub fn get_pake_config() -> (PakeConfig, Config) {
 }
 
 pub fn get_data_dir(app: &AppHandle, package_name: String) -> std::io::Result<PathBuf> {
-    let data_dir = app
+    #[cfg(target_os = "windows")]
+    let base_dir = app
+        .path()
+        .local_data_dir()
+        .map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Failed to resolve local data dir: {err}"),
+            )
+        })?;
+
+    #[cfg(not(target_os = "windows"))]
+    let base_dir = app
         .path()
         .config_dir()
         .map_err(|err| {
@@ -32,8 +44,9 @@ pub fn get_data_dir(app: &AppHandle, package_name: String) -> std::io::Result<Pa
                 std::io::ErrorKind::NotFound,
                 format!("Failed to resolve config dir: {err}"),
             )
-        })?
-        .join(package_name);
+        })?;
+
+    let data_dir = base_dir.join(package_name);
 
     if !data_dir.exists() {
         std::fs::create_dir_all(&data_dir).map_err(|err| {
@@ -43,6 +56,27 @@ pub fn get_data_dir(app: &AppHandle, package_name: String) -> std::io::Result<Pa
             )
         })?;
     }
+
+    // Probe write permission early with a clear error instead of
+    // the confusing WebView2/Edge native dialog when the folder is
+    // redirected (OneDrive KFM, domain policies) or has corrupted ACLs.
+    let probe = data_dir.join(".pake_write_test");
+    if let Err(e) = std::fs::write(&probe, b"test") {
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!(
+                "Cannot write to WebView2 data directory '{}'. \
+This folder may be redirected by OneDrive Known Folder Move or domain policy, \
+or have corrupted permissions (e.g., from a previous run as Administrator). \
+\nFix: delete the folder '{}' and restart the app, \
+or run the app once as the current user (not as Administrator). \
+Original error: {e}",
+                data_dir.display(),
+                data_dir.display(),
+            ),
+        ));
+    }
+    let _ = std::fs::remove_file(&probe); // best-effort cleanup
 
     Ok(data_dir)
 }
@@ -111,14 +145,14 @@ pub fn get_download_message_with_lang(
     .to_string()
 }
 
-/// Check if the file exists. If it does, append `-N` to the stem until a free
-/// path is found.
-///
-/// Robustness notes:
-/// - Files without an extension are handled (we keep them extensionless).
-/// - If the numeric suffix would overflow `u32::MAX` we fall back to the
-///   original file_path so the caller never enters an infinite loop on
-///   pathologically large filenames (regression guard for #1183).
+// Check if the file exists. If it does, append `-N` to the stem until a free
+// path is found.
+//
+// Robustness notes:
+// - Files without an extension are handled (we keep them extensionless).
+// - If the numeric suffix would overflow `u32::MAX` we fall back to the
+//   original file_path so the caller never enters an infinite loop on
+//   pathologically large filenames (regression guard for #1183).
 pub fn check_file_or_append(file_path: &str) -> String {
     let mut new_path = PathBuf::from(file_path);
 
